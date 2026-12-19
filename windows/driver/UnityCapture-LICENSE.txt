@@ -1,0 +1,8 @@
+## License
+
+Unity Capture is divided into two parts that are separately licensed.  
+The filter 'UnityCaptureFilter' is available under the [MIT license](https://choosealicense.com/licenses/mit/).  
+The Unity plugin 'UnityCapturePlugin' is available under the [zlib license](https://choosealicense.com/licenses/zlib/) (so attribution in your Unity project is optional).
+
+Source: https://github.com/schellingb/UnityCapture (filter DLLs from Install/, unmodified)
+MIT License, Copyright (c) 2018 Bernhard Schelling

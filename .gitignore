@@ -1,0 +1,9 @@
+# build output (binaries are attached to GitHub releases)
+dist/
+android/build/
+windows/build/
+__pycache__/
+*.pyc
+# APK signing key: keep it locally, never publish it
+*.keystore
+*.idsig
