@@ -7,3 +7,4 @@ __pycache__/
 # APK signing key: keep it locally, never publish it
 *.keystore
 *.idsig
+windows/redist/

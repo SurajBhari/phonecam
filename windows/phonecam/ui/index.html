@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PhoneCam</title>
+<style>
+  :root {
+    --base: #1A1D21; --panel: #23272D; --raised: #2C3138; --line: #343A42;
+    --text: #ECEEF0; --muted: #8B939C; --mint: #4CC38A; --on-mint: #0E2A1D; --tally: #E5484D; --focus: #FFD27A;
+    --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --readout: "Bahnschrift", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--base); color: var(--text); font: 14px/1.45 var(--ui); }
+  body { display: grid; grid-template-rows: auto 1fr; overflow: hidden; user-select: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+  /* top bar */
+  .bar { display: flex; align-items: center; gap: 14px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 10px; font: 600 17px var(--ui); }
+  .brand img { width: 28px; height: 28px; }
+  .device { position: relative; margin-left: 8px; }
+  .device-btn { display: flex; align-items: center; gap: 9px; padding: 7px 12px 7px 11px; border-radius: 10px; background: var(--panel); }
+  .device-btn:hover { background: var(--raised); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--mint); }
+  .dot.wait { background: var(--muted); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .device-btn .sub { color: var(--muted); }
+  .caret { color: var(--muted); font-size: 11px; }
+  .pop { position: absolute; top: calc(100% + 8px); left: 0; width: 320px; padding: 8px; border-radius: 14px; background: var(--panel);
+         border: 1px solid var(--line); box-shadow: 0 18px 40px rgba(0,0,0,.45); z-index: 20; display: none; }
+  .pop.open { display: block; }
+  .pop h4 { margin: 6px 8px 6px; font: 400 12px var(--ui); color: var(--muted); }
+  .phone-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border-radius: 9px; text-align: left; }
+  .phone-row:hover { background: var(--raised); }
+  .phone-row .ip { margin-left: auto; color: var(--muted); font: 13px var(--readout); }
+  .manual { display: flex; gap: 6px; padding: 8px; }
+  .manual input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--base); color: var(--text); font: 14px var(--readout); }
+  .pop .danger { width: 100%; padding: 9px 10px; text-align: left; color: #FF9592; border-radius: 9px; }
+  .pop .danger:hover { background: var(--raised); }
+  .spacer { flex: 1; }
+  .version { color: var(--muted); font-size: 12px; }
+  .btn { padding: 8px 14px; border-radius: 9px; background: var(--raised); font-weight: 600; }
+  .btn:hover { background: #363c44; }
+  .btn.primary { background: var(--mint); color: var(--on-mint); }
+  .btn.primary:hover { background: #5fd39b; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .update { display: none; align-items: center; gap: 12px; padding: 6px 6px 6px 14px; border-radius: 12px; background: var(--panel); }
+  .update.show { display: flex; }
+  .update .meter { width: 120px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; display: none; }
+  .update .meter i { display: block; height: 100%; width: 0; background: var(--mint); transition: width .2s; }
+
+  /* stage */
+  .stage { display: grid; grid-template-columns: minmax(0, 1fr) 340px; min-height: 0; }
+  .viewer { display: flex; flex-direction: column; padding: 20px; gap: 16px; min-width: 0; min-height: 0; }
+  .frame-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+  .frame { position: relative; width: 100%; max-height: 100%; aspect-ratio: 16 / 9; border-radius: 18px; background: #000; overflow: hidden; }
+  .frame img.feed { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: crosshair; display: none; }
+  .frame.live img.feed { display: block; }
+  .chip { position: absolute; padding: 5px 10px; border-radius: 8px; font: 600 12px var(--ui); background: rgba(0,0,0,.6); backdrop-filter: blur(6px); }
+  .chip.tally { top: 14px; left: 14px; background: var(--tally); color: #fff; display: none; align-items: center; gap: 7px; }
+  .chip.tally::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #fff; }
+  .frame.on-air .chip.tally { display: flex; }
+  .chip.size { top: 14px; right: 14px; font: 13px var(--readout); font-variant-numeric: tabular-nums; display: none; }
+  .frame.live .chip.size { display: block; }
+  .chip.locked { bottom: 14px; left: 50%; transform: translateX(-50%); display: none; cursor: pointer; }
+  .chip.locked:hover { background: rgba(0,0,0,.8); }
+  .frame.live.point .chip.locked { display: block; }
+  .ring { position: absolute; width: 74px; height: 74px; margin: -37px 0 0 -37px; border: 2px solid var(--focus); border-radius: 14px;
+          pointer-events: none; opacity: 0; }
+  .ring.go { animation: ring 1.6s ease-out forwards; }
+  @keyframes ring { 0% { transform: scale(1.4); opacity: 1; } 15% { transform: scale(1); opacity: 1; } 70% { opacity: 1; } 100% { opacity: 0; } }
+
+  .empty { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 32px; text-align: center; background: #15181B; }
+  .empty.show { display: flex; }
+  .empty h2 { margin: 0; font: 600 26px var(--ui); letter-spacing: -.01em; }
+  .empty p { margin: 0 0 14px; color: var(--muted); max-width: 46ch; }
+  .found { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  .found button { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
+  .found button:hover { border-color: var(--mint); }
+  .found .ip { color: var(--muted); font: 13px var(--readout); }
+  .scan { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+  .scan .bars { display: flex; gap: 3px; align-items: flex-end; height: 14px; }
+  .scan .bars i { width: 3px; background: var(--mint); border-radius: 1px; animation: bar 1s ease-in-out infinite; }
+  .scan .bars i:nth-child(2) { animation-delay: .15s; } .scan .bars i:nth-child(3) { animation-delay: .3s; }
+  @keyframes bar { 0%, 100% { height: 4px; } 50% { height: 14px; } }
+
+  /* deck under the preview */
+  .deck { display: flex; align-items: center; gap: 14px; }
+  .power { width: 52px; height: 52px; border-radius: 50%; border: 1.5px solid var(--line); display: grid; place-items: center; flex: none; }
+  .power svg { width: 22px; height: 22px; stroke: var(--text); }
+  .power.on { background: var(--mint); border-color: var(--mint); }
+  .power.on svg { stroke: var(--on-mint); }
+  .power:disabled { opacity: .4; cursor: default; }
+  .lenses { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; flex: 1; }
+  .lens { flex: none; padding: 9px 15px; border-radius: 22px; border: 1px solid var(--line); font: 15px var(--readout); font-variant-numeric: tabular-nums; }
+  .lens:hover { border-color: #4a525c; }
+  .lens.sel { background: var(--mint); border-color: var(--mint); color: var(--on-mint); }
+  .mirror { display: flex; align-items: center; gap: 10px; color: var(--muted); flex: none; }
+
+  /* control column */
+  .controls { border-left: 1px solid var(--line); overflow-y: auto; padding: 8px 22px 28px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .controls.disabled { opacity: .35; pointer-events: none; }
+  .group { padding: 16px 0 18px; border-bottom: 1px solid var(--line); }
+  .group:last-child { border-bottom: 0; }
+  .group h3 { margin: 0 0 4px; font: 600 15px var(--ui); }
+  .row { margin-top: 14px; }
+  .row .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--muted); }
+  .readout { font: 22px var(--readout); font-variation-settings: "wdth" 85; font-variant-numeric: tabular-nums; color: var(--text); }
+  .hint { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 26px; margin: 6px 0 0; background: transparent; --p: 50%; }
+  input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--mint) var(--p), var(--line) var(--p)); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px; border-radius: 50%; background: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .seg { display: flex; margin-top: 8px; padding: 3px; border: 1px solid var(--line); border-radius: 11px; }
+  .seg button { flex: 1; padding: 7px 0; border-radius: 8px; color: var(--muted); font-weight: 600; }
+  .seg button:hover { color: var(--text); }
+  .seg button.sel { background: var(--mint); color: var(--on-mint); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .chips button { padding: 7px 13px; border-radius: 18px; border: 1px solid var(--line); }
+  .chips button:hover { border-color: #4a525c; }
+  .chips button.sel { background: var(--mint); border-color: var(--mint); color: var(--on-mint); }
+  .toggle { display: flex; align-items: center; gap: 14px; margin-top: 14px; cursor: pointer; }
+  .toggle .txt { flex: 1; }
+  .toggle .txt small { display: block; color: var(--muted); font-size: 13px; }
+  .switch { width: 40px; height: 24px; border-radius: 12px; background: var(--line); position: relative; flex: none; transition: background .15s; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #B5BAC0; transition: transform .15s, background .15s; }
+  .switch.on { background: rgba(76,195,138,.4); }
+  .switch.on::after { transform: translateX(16px); background: var(--mint); }
+  .error { margin: 0 0 4px; padding: 10px 12px; border-radius: 10px; background: rgba(229,72,77,.12); color: #FF9592; font-size: 13px; display: none; }
+  .error.show { display: block; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><img src="logo.png" alt="">PhoneCam</div>
+  <div class="device">
+    <button class="device-btn" id="deviceBtn" aria-haspopup="true">
+      <span class="dot wait" id="dot"></span><span id="deviceName">Looking for your phone</span><span class="caret">▾</span>
+    </button>
+    <div class="pop" id="pop">
+      <h4>Phones on this network</h4>
+      <div id="popPhones"></div>
+      <h4>Phone not listed? Enter its address</h4>
+      <form class="manual" id="manualForm"><input id="manualIp" placeholder="192.168.1.23" spellcheck="false"><button class="btn" type="submit">Connect</button></form>
+      <button class="danger" id="disconnectBtn">Disconnect</button>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <div class="update" id="update">
+    <span id="updateText"></span><span class="meter" id="meter"><i id="meterBar"></i></span>
+    <button class="btn primary" id="updateBtn">Update now</button>
+  </div>
+  <button class="version" id="version" title="Check for updates"></button>
+</header>
+
+<main class="stage">
+  <section class="viewer">
+    <div class="frame-wrap">
+      <div class="frame" id="frame">
+        <img class="feed" id="feed" alt="Live camera preview. Click to focus.">
+        <div class="chip tally">On air</div>
+        <div class="chip size" id="size"></div>
+        <button class="chip locked" id="locked">Focus locked here · Click to go back to auto</button>
+        <div class="ring" id="ring"></div>
+        <div class="empty" id="empty"></div>
+      </div>
+    </div>
+    <div class="deck">
+      <button class="power" id="power" aria-label="Turn camera on or off">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>
+      </button>
+      <div class="lenses" id="lenses"></div>
+      <label class="mirror"><span>Mirror</span><span class="switch" id="mirror" role="switch" tabindex="0"></span></label>
+    </div>
+  </section>
+  <aside class="controls" id="controls"></aside>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let api, S = {}, panelSig = "", lensSig = "", foundSig = "", dragging = false;
+const refreshers = [];
+
+// ---------- formatting ----------
+const fmt = {
+  ev: v => Math.abs(v) < 0.05 ? "0 EV" : (v > 0 ? "+" : "−") + Math.abs(v).toFixed(1) + " EV",
+  shutter: ns => { const s = ns / 1e9; return s >= 0.3 ? s.toFixed(1) + " s" : "1/" + Math.round(1 / s) + " s"; },
+  dist: d => d < 0.05 ? "∞" : (1 / d < 1 ? Math.round(100 / d) + " cm" : (1 / d).toFixed(1) + " m"),
+  zoom: z => z.toFixed(1) + "×",
+};
+const logScale = (lo, hi, p) => lo * Math.pow(hi / lo, p);
+const invLog = (lo, hi, v) => Math.log(v / lo) / Math.log(hi / lo);
+const AWB = { "auto": "Auto", "daylight": "Daylight", "cloudy": "Cloudy", "shade": "Shade", "fluorescent": "Fluorescent",
+              "warm-fluorescent": "Warm fluorescent", "incandescent": "Tungsten", "twilight": "Twilight" };
+const BAND = { "auto": "Auto", "50hz": "50 Hz", "60hz": "60 Hz", "off": "Off" };
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+// ---------- control builders (append into a group, register a refresher) ----------
+function slider(group, label, show, get, set) {
+  const row = el("div", "row"), top = el("div", "top"), val = el("span", "readout"), input = el("input");
+  top.append(el("span", null, label), val);
+  input.type = "range"; input.min = 0; input.max = 1000;
+  let last = 0;
+  const paint = () => { input.style.setProperty("--p", (input.value / 10) + "%"); val.textContent = show(input.value / 1000); };
+  input.addEventListener("input", () => { dragging = true; paint(); const now = Date.now(); if (now - last > 70) { last = now; set(input.value / 1000); } });
+  input.addEventListener("change", () => { dragging = false; set(input.value / 1000); });
+  row.append(top, input); group.append(row);
+  refreshers.push(() => { input.value = Math.round(Math.max(0, Math.min(1, get())) * 1000); paint(); });
+}
+function segmented(group, label, options, get, set) {
+  const row = el("div", "row"); row.append(el("div", "top", label));
+  const seg = el("div", "seg"); row.append(seg); group.append(row);
+  const btns = options.map(([v, t]) => { const b = el("button", null, t); b.onclick = () => set(v); seg.append(b); return [v, b]; });
+  refreshers.push(() => { const cur = get(); btns.forEach(([v, b]) => b.classList.toggle("sel", v === cur)); });
+}
+function chips(group, label, options, get, set) {
+  const row = el("div", "row"); row.append(el("div", "top", label));
+  const box = el("div", "chips"); row.append(box); group.append(row);
+  const btns = options.map(([v, t]) => { const b = el("button", null, t); b.onclick = () => set(v); box.append(b); return [v, b]; });
+  refreshers.push(() => { const cur = get(); btns.forEach(([v, b]) => b.classList.toggle("sel", v === cur)); });
+}
+function toggle(group, label, sub, get, set) {
+  const row = el("label", "toggle"), txt = el("span", "txt", label), sw = el("span", "switch");
+  if (sub) txt.append(el("small", null, sub));
+  sw.setAttribute("role", "switch"); sw.tabIndex = 0;
+  row.append(txt, sw); group.append(row);
+  row.onclick = e => { e.preventDefault(); set(!get()); };
+  sw.onkeydown = e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); set(!get()); } };
+  refreshers.push(() => { sw.classList.toggle("on", !!get()); sw.setAttribute("aria-checked", !!get()); });
+}
+const hint = (group, text) => group.append(el("p", "hint", text));
+function section(title) { const g = el("div", "group"); g.append(el("h3", null, title)); $("controls").append(g); return g; }
+
+// settings changes are applied locally at once, then confirmed by the phone's next state
+function setSetting(key, value) { if (S.phone && S.phone.settings) S.phone.settings[key] = value; api.set(key, value); }
+
+// ---------- control panel ----------
+function buildPanel(p) {
+  const c = p.caps || {}, st = () => (S.phone && S.phone.settings) || {};
+  const box = $("controls"); box.innerHTML = ""; refreshers.length = 0;
+  const err = el("p", "error"); err.id = "phoneError"; box.append(err);
+
+  const ex = section("Exposure");
+  const manualOk = c.iso && c.shutter;
+  if (manualOk) segmented(ex, "Mode", [["auto", "Auto"], ["manual", "Manual"]], () => st().exposure, v => setSetting("exposure", v));
+  if (manualOk && p.settings.exposure === "manual") {
+    const [ilo, ihi] = c.iso, [slo, shi] = c.shutter;
+    slider(ex, "ISO", q => Math.round(logScale(ilo, ihi, q)), () => invLog(ilo, ihi, st().iso), q => setSetting("iso", Math.round(logScale(ilo, ihi, q))));
+    slider(ex, "Shutter", q => fmt.shutter(logScale(slo, shi, q)), () => invLog(slo, shi, st().shutter_ns), q => setSetting("shutter_ns", Math.round(logScale(slo, shi, q))));
+    hint(ex, "Longer shutter times brighten the picture but lower the frame rate.");
+  } else if (c.ae_comp) {
+    const [lo, hi, step] = c.ae_comp;
+    slider(ex, "Brightness", q => fmt.ev(Math.round(lo + q * (hi - lo)) * step), () => (st().ae_comp - lo) / (hi - lo), q => setSetting("ae_comp", Math.round(lo + q * (hi - lo))));
+    toggle(ex, "Lock exposure", "Keeps brightness steady when people move in and out of frame", () => st().ae_lock, v => setSetting("ae_lock", v));
+  } else hint(ex, "This camera manages exposure automatically.");
+
+  const fo = section("Focus");
+  const fmin = c.focus_min || 0;
+  if (fmin <= 0) hint(fo, "This lens has fixed focus.");
+  else {
+    segmented(fo, "Mode", [["auto", "Auto"], ["manual", "Manual"]], () => st().focus === "manual" ? "manual" : "auto", v => setSetting("focus", v));
+    if (p.settings.focus === "manual")
+      slider(fo, "Distance", q => fmt.dist(fmin * (1 - q)), () => 1 - st().focus_distance / fmin, q => setSetting("focus_distance", fmin * (1 - q)));
+    else if (c.tap) hint(fo, "Click someone in the preview to focus and set exposure on them.");
+  }
+
+  const co = section("Color");
+  if (c.awb && c.awb.length > 1) chips(co, "White balance", c.awb.map(v => [v, AWB[v] || v]), () => st().awb, v => setSetting("awb", v));
+  else hint(co, "This camera sets white balance automatically.");
+
+  const li = section("Light");
+  if (c.torch) toggle(li, "Torch", "Lights up your face using the phone's flash", () => st().torch, v => setSetting("torch", v));
+  if (c.low_light) toggle(li, "Low-light mode", "Lets the frame rate drop so dim rooms look brighter", () => st().low_light, v => setSetting("low_light", v));
+  if (c.antiband && c.antiband.length > 1) {
+    segmented(li, "Anti-flicker", c.antiband.map(v => [v, BAND[v] || v]), () => st().antiband, v => setSetting("antiband", v));
+    hint(li, "If room lights cause stripes, match your mains: 50 Hz in most of the world, 60 Hz in the Americas.");
+  }
+
+  const vi = section("Video");
+  if (c.res && c.res.length > 1) segmented(vi, "Resolution", c.res.map(v => [v, v]), () => st().res, v => setSetting("res", v));
+  if (c.zoom && c.zoom[1] > c.zoom[0] + 0.01) {
+    const lo = c.zoom[0], hi = Math.min(c.zoom[1], 10);
+    slider(vi, "Zoom", q => fmt.zoom(lo + q * (hi - lo)), () => (st().zoom - lo) / (hi - lo), q => setSetting("zoom", +(lo + q * (hi - lo)).toFixed(2)));
+  }
+  if (c.stab) toggle(vi, "Stabilization", "Smooths out hand shake. Crops the picture slightly", () => st().stab, v => setSetting("stab", v));
+}
+
+// ---------- render ----------
+function render() {
+  const p = S.phone || {}, connected = S.connected, frame = $("frame");
+  // device picker
+  $("dot").className = "dot " + (connected ? "ok" : "wait");
+  $("deviceName").textContent = connected ? p.device : (S.connecting ? "Connecting" : S.status);
+  $("disconnectBtn").style.display = connected || S.connecting ? "block" : "none";
+  const fsig = JSON.stringify(S.phones) + connected;
+  if (fsig !== foundSig) { foundSig = fsig; renderPhones(); }
+  // frame states
+  frame.classList.toggle("live", S.live);
+  frame.classList.toggle("on-air", S.live && S.on_air);
+  frame.classList.toggle("point", (p.settings || {}).focus === "point");
+  $("size").textContent = p.size || "";
+  renderEmpty(p);
+  // deck
+  $("power").disabled = !connected;
+  $("power").classList.toggle("on", connected && !!p.on);
+  $("mirror").classList.toggle("on", S.mirror);
+  const lsig = connected ? JSON.stringify(p.cameras) + p.camera : "";
+  if (lsig !== lensSig) {
+    lensSig = lsig;
+    $("lenses").innerHTML = "";
+    (connected ? p.cameras : []).forEach(c => {
+      const b = el("button", "lens" + (c.id === p.camera ? " sel" : ""), c.short || c.label);
+      b.title = c.label; b.onclick = () => api.select(c.id); $("lenses").append(b);
+    });
+  }
+  // controls
+  $("controls").classList.toggle("disabled", !connected || !p.on);
+  const sig = connected ? JSON.stringify(p.caps) + (p.settings || {}).exposure + ((p.settings || {}).focus === "manual") : "none";
+  if (sig !== panelSig) { panelSig = sig; if (connected) buildPanel(p); else { $("controls").innerHTML = '<p class="hint" style="margin-top:22px">Exposure, focus, color, light and video controls for your phone\'s camera appear here once it connects.</p>'; refreshers.length = 0; } }
+  if (!dragging) refreshers.forEach(f => f());
+  const err = $("phoneError"); if (err) { err.textContent = p.error || ""; err.classList.toggle("show", !!p.error); }
+  renderUpdate();
+}
+
+function renderEmpty(p) {
+  const empty = $("empty"); let html = null;
+  if (!S.connected) {
+    const list = S.phones.length ? `<div class="found">${S.phones.map(ph =>
+      `<button data-ip="${ph.ip}"><span class="dot ok"></span>${esc(ph.name)}<span class="ip">${ph.ip}</span></button>`).join("")}</div>`
+      : `<div class="scan"><span class="bars"><i></i><i></i><i></i></span>Searching this network</div>`;
+    html = `<h2>${S.connecting ? "Connecting to your phone" : "Open PhoneCam on your phone"}</h2>
+      <p>Keep the phone on the same Wi-Fi as this PC. It connects by itself, and remembers the phone next time.</p>${list}`;
+  } else if (!p.on) {
+    html = `<h2>Camera is off</h2><p>Video apps see a black picture until you turn it back on.</p><button class="btn primary" id="turnOn">Turn camera on</button>`;
+  } else if (!S.live) {
+    html = `<h2>Starting camera</h2><p>${esc(p.error || "Waiting for the first picture from the phone.")}</p>`;
+  }
+  if (html !== empty._html) {
+    empty._html = html;
+    empty.innerHTML = html || "";
+    empty.classList.toggle("show", !!html);
+    empty.querySelectorAll("[data-ip]").forEach(b => b.onclick = () => api.connect(b.dataset.ip));
+    const on = empty.querySelector("#turnOn"); if (on) on.onclick = () => api.power(true);
+  }
+}
+
+function renderPhones() {
+  const box = $("popPhones"); box.innerHTML = "";
+  if (!S.phones.length) { const h = el("div", "hint", "None found yet. Open PhoneCam on the phone."); h.style.padding = "0 10px 6px"; box.append(h); }
+  S.phones.forEach(ph => {
+    const b = el("button", "phone-row"); b.append(el("span", "dot ok"), el("span", null, ph.name), el("span", "ip", ph.ip));
+    b.onclick = () => { api.connect(ph.ip); closePop(); }; box.append(b);
+  });
+}
+
+function renderUpdate() {
+  const u = S.update || {}, box = $("update"), btn = $("updateBtn"), meter = $("meter");
+  $("version").textContent = u.state === "checking" ? "Checking for updates…" : u.state === "latest" ? `Version ${S.version} · up to date`
+    : u.state === "error" ? u.error : `Version ${S.version}`;
+  const show = ["available", "downloading", "launching"].includes(u.state);
+  box.classList.toggle("show", show);
+  if (!show) return;
+  meter.style.display = u.state === "downloading" ? "block" : "none";
+  $("meterBar").style.width = Math.round((u.progress || 0) * 100) + "%";
+  $("updateText").textContent = u.error ? u.error : u.state === "downloading" ? `Downloading ${u.version}`
+    : u.state === "launching" ? "Opening the installer" : `PhoneCam ${u.version} is available`;
+  btn.disabled = u.state !== "available";
+  btn.textContent = u.state === "available" ? "Update now" : u.state === "downloading" ? Math.round((u.progress || 0) * 100) + "%" : "…";
+}
+
+const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+function closePop() { $("pop").classList.remove("open"); }
+
+// ---------- events ----------
+$("deviceBtn").onclick = e => { e.stopPropagation(); $("pop").classList.toggle("open"); $("manualIp").value = S.last_ip || ""; };
+$("pop").onclick = e => e.stopPropagation();
+document.onclick = closePop;
+document.onkeydown = e => { if (e.key === "Escape") closePop(); };
+$("manualForm").onsubmit = e => { e.preventDefault(); api.connect($("manualIp").value); closePop(); };
+$("disconnectBtn").onclick = () => { api.disconnect(); closePop(); };
+$("power").onclick = () => api.power(!(S.phone && S.phone.on));
+$("mirror").onclick = $("mirror").parentElement.onclick = e => { e.preventDefault(); S.mirror = !S.mirror; api.mirror(S.mirror); render(); };
+$("locked").onclick = () => api.reset_focus();
+$("updateBtn").onclick = () => api.install_update();
+$("version").onclick = () => api.check_update();
+$("feed").onclick = async e => {
+  const r = e.currentTarget.getBoundingClientRect(), u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+  if (await api.focus(u, v)) {
+    const ring = $("ring"); ring.style.left = (u * 100) + "%"; ring.style.top = (v * 100) + "%";
+    ring.classList.remove("go"); void ring.offsetWidth; ring.classList.add("go");
+  }
+};
+
+async function tick() {
+  try { S = await api.state(); render(); } catch (e) { /* window closing */ }
+  setTimeout(tick, 200);
+}
+window.addEventListener("pywebviewready", () => { api = window.pywebview.api; $("feed").src = "/preview.mjpg"; tick(); });
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-from phonecam.app import main
+from phonecam.webui import main
 
 if __name__ == "__main__":
     main()

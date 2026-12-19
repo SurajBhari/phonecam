@@ -12,11 +12,26 @@ Use your Android phone's cameras as a Windows webcam over Wi-Fi.
 3. Open PhoneCam on the PC. It finds the phone and connects by itself. No IP needed.
 4. In your video app, pick the camera **PhoneCam**.
 
-Both apps show the same controls and stay in sync:
-- **Camera on/off**: either side can switch it.
-- **Camera choice**: every camera the phone exposes, including the separate ultra-wide/tele lenses inside a multi-camera module (labelled with the 35mm-equivalent focal length).
+Everything is controllable from either side, and both stay in sync:
 
+| | Controls |
+|---|---|
+| Camera | On/off, every lens (ultra-wide, wide, tele, front, plus the separate lenses inside multi-camera modules, labelled by 35mm-equivalent focal length) |
+| Exposure | Brightness (EV), exposure lock, manual ISO + shutter |
+| Focus | Continuous auto, manual distance, **tap / click on the preview to focus and meter on a person** |
+| Color | White-balance presets |
+| Light | Torch, low-light mode (lets the frame rate drop), anti-flicker 50/60 Hz |
+| Video | 720p / 1080p, zoom, stabilization, mirror (PC) |
+
+The red **On air** light (on both apps) means a video app is using the PhoneCam webcam right now.
 While no phone is connected, or the camera is off, the webcam shows a plain black frame.
+Only controls the selected lens supports are shown.
+
+## Updates
+
+Both apps check GitHub Releases on start. When a new version is out:
+- **PC:** click *Update now* and it downloads `PhoneCam-Setup.exe` and opens the installer.
+- **Phone:** tap *Update* and Android asks to install the new APK. The first time, Android asks you to allow PhoneCam to install apps, and Play Protect may offer a scan; choose *Install without scanning* or let it scan.
 
 ## How the PC finds the phone
 
@@ -40,11 +55,12 @@ TCP 5757 (video + control), UDP 5758 (probe), UDP 5759 (beacon). The installer a
 ## Build
 
 - APK: `bash android/build_apk.sh` (JDK 17+, Android build-tools 36, platform android-35; no Gradle). Signed with `android/phonecam.keystore`. Keep that file, or phones will refuse updates over the installed app.
-- Windows: `bash windows/build_windows.sh` (Python with pillow + pyinstaller, Inno Setup 6).
+- Windows: `bash windows/build_windows.sh` (Python with pillow + pywebview + pyinstaller, Inno Setup 6). The UI is HTML in a WebView2 window; the installer adds the WebView2 runtime on the rare PCs without it.
+- Version: `windows/phonecam/__init__.py` and `VERSION_NAME`/`VERSION_CODE` in `android/build_apk.sh`. Tag releases `vX.Y.Z` with the APK and `PhoneCam-Setup.exe` attached, because the updaters look for those files.
 - Logo: `python assets/make_logo.py` regenerates every icon from one drawing.
 
 Tests (run from `windows/`, with the phone app running; for the emulator first run `adb forward tcp:5757 tcp:5757`):
-- `python -m tools.test_link [phone-ip] [--watch]` checks state, frames, keep-alive, and toggles from both sides.
+- `python -m tools.test_link [phone-ip] [--watch]` checks state, frames, keep-alive, toggles from both sides, and every camera control.
 - `python -m tools.test_vcam` checks the shared-memory protocol used to feed the webcam driver.
 
 ## Credits

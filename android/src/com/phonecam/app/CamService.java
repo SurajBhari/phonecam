@@ -7,17 +7,18 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.YuvImage;
-import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -47,21 +48,23 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Owns the camera, the TCP stream server and the LAN discovery responder.
+ * Owns the camera, the TCP stream server, discovery and the camera settings.
  * Wire format (both directions): [1 byte type][4 byte big-endian length][payload]
  *   'J' = UTF-8 JSON (state from phone, commands from PC)
  *   'F' = frame from phone: [2 byte rotation degrees][JPEG bytes]
+ *   'P' = keep-alive, empty
  * Every change, from the phone UI or the PC, goes through here and is pushed to both.
  */
 public class CamService extends Service {
@@ -69,7 +72,8 @@ public class CamService extends Service {
     public static final int UDP_PORT = 5758;
     public static final int BEACON_PORT = 5759;
     private static final String CHANNEL = "phonecam";
-    private static final int TARGET_W = 1280, TARGET_H = 720, JPEG_QUALITY = 75;
+    private static final int JPEG_QUALITY = 80;
+    private static final long MAX_SHUTTER_NS = 125_000_000L; // 1/8 s
 
     public interface Listener {
         void onStateChanged();
@@ -77,21 +81,27 @@ public class CamService extends Service {
     }
 
     public static class CamInfo {
-        String key, logicalId, physicalId, label;
+        String key, logicalId, physicalId, label, shortLabel;
         boolean front;
         int sensorOrientation;
         StreamConfigurationMap map;
+        CameraCharacteristics chars;      // the lens actually streamed (physical when set)
+        CameraCharacteristics logicalChars;
     }
 
     private static CamService instance;
     static CamService get() { return instance; }
 
-    final List<CamInfo> cameras = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final List<CamInfo> cameras = new CopyOnWriteArrayList<>();
     volatile String currentKey;
     volatile boolean on = true;
     volatile String error;
     volatile String clientAddr;
     volatile String streamSize = "";
+    volatile int lastRotation;
+    volatile boolean onAir;   // the PC reports a video app is using the webcam right now
+    final CamSettings settings = new CamSettings();
+    volatile JSONObject caps = new JSONObject();
 
     private Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -101,6 +111,8 @@ public class CamService extends Service {
     private CameraDevice device;
     private CameraCaptureSession session;
     private ImageReader reader;
+    private CamInfo openInfo;
+    private Size openSize;
     private int generation;
     private volatile int deviceOrientation;
     private OrientationEventListener orientationListener;
@@ -112,6 +124,7 @@ public class CamService extends Service {
     private DatagramSocket udpSocket;
     private volatile Client client;
     private long lastPreviewMs;
+    private SharedPreferences prefs;
 
     // ---------- lifecycle ----------
 
@@ -121,6 +134,7 @@ public class CamService extends Service {
         instance = this;
         running = true;
         cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        prefs = getSharedPreferences("phonecam", MODE_PRIVATE);
         camThread = new HandlerThread("cam");
         camThread.start();
         cam = new Handler(camThread.getLooper());
@@ -146,7 +160,10 @@ public class CamService extends Service {
 
         cam.post(() -> {
             enumerateCameras();
-            if (!cameras.isEmpty()) currentKey = cameras.get(0).key;
+            settings.load(prefs.getString("settings", null));
+            String saved = prefs.getString("camera", null);
+            currentKey = find(saved) != null ? saved : (cameras.isEmpty() ? null : cameras.get(0).key);
+            on = prefs.getBoolean("on", true);
             openCamera();
         });
         new Thread(this::serverLoop, "tcp").start();
@@ -155,9 +172,7 @@ public class CamService extends Service {
     }
 
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_NOT_STICKY;
-    }
+    public int onStartCommand(Intent intent, int flags, int startId) { return START_NOT_STICKY; }
 
     @Override
     public void onDestroy() {
@@ -168,10 +183,7 @@ public class CamService extends Service {
         if (udpSocket != null) udpSocket.close();
         Client c = client;
         if (c != null) c.close();
-        cam.post(() -> {
-            closeCamera();
-            camThread.quitSafely();
-        });
+        cam.post(() -> { closeCamera(); camThread.quitSafely(); });
         if (wakeLock.isHeld()) wakeLock.release();
         if (wifiLock.isHeld()) wifiLock.release();
         if (multicastLock.isHeld()) multicastLock.release();
@@ -192,8 +204,8 @@ public class CamService extends Service {
         }
         PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification n = b.setContentTitle("PhoneCam is running")
-                .setContentText("Webcam server on port " + TCP_PORT)
+        Notification n = b.setContentTitle("PhoneCam is ready")
+                .setContentText("Your PC can use this phone as a webcam")
                 .setSmallIcon(R.drawable.ic_notify)
                 .setContentIntent(pi)
                 .setOngoing(true)
@@ -202,7 +214,7 @@ public class CamService extends Service {
         else startForeground(1, n);
     }
 
-    // ---------- public controls (called from UI or network) ----------
+    // ---------- public controls (UI or network) ----------
 
     void setListener(Listener l) { listener = l; }
 
@@ -210,6 +222,8 @@ public class CamService extends Service {
         cam.post(() -> {
             if (key == null || key.equals(currentKey) || find(key) == null) return;
             currentKey = key;
+            settings.resetForNewCamera();
+            persist();
             openCamera();
         });
     }
@@ -218,9 +232,33 @@ public class CamService extends Service {
         cam.post(() -> {
             if (on == value) return;
             on = value;
+            persist();
             openCamera();
         });
     }
+
+    /** Generic setting change; resolution reopens the camera, everything else updates the live request. */
+    void setSetting(String key, Object value) {
+        cam.post(() -> {
+            if (!settings.set(key, value)) return;
+            persist();
+            if ("res".equals(key)) openCamera();
+            else { applyRequest(false); notifyState(); }
+        });
+    }
+
+    /** Tap / click to focus and meter. x, y are 0..1 in the un-rotated camera image. */
+    void focusAt(float x, float y) {
+        cam.post(() -> {
+            settings.focus = "point";
+            settings.point = new float[]{clamp01(x), clamp01(y)};
+            persist();
+            applyRequest(true);
+            notifyState();
+        });
+    }
+
+    void resetFocus() { setSetting("focus", "auto"); }
 
     static String localIp() {
         try {
@@ -231,7 +269,12 @@ public class CamService extends Service {
                 }
             }
         } catch (Exception ignored) { }
-        return "no Wi-Fi";
+        return null;
+    }
+
+    private void persist() {
+        prefs.edit().putString("settings", settings.toJson().toString())
+                .putString("camera", currentKey).putBoolean("on", on).apply();
     }
 
     // ---------- cameras ----------
@@ -239,97 +282,295 @@ public class CamService extends Service {
     private void enumerateCameras() {
         cameras.clear();
         try {
-            List<String> ids = new ArrayList<>(Arrays.asList(cm.getCameraIdList()));
-            for (String id : ids) addCamera(id, null);
-        } catch (CameraAccessException e) {
+            for (String id : cm.getCameraIdList()) addCamera(id);
+            // two lenses with the same focal length (e.g. a logical camera and its main lens) need telling apart
+            for (CamInfo a : cameras)
+                for (CamInfo b : cameras)
+                    if (a != b && a.shortLabel.equals(b.shortLabel) && b.physicalId != null)
+                        b.shortLabel = b.shortLabel + " · lens " + b.physicalId;
+        } catch (Exception e) {
             error = "Cannot list cameras: " + e.getMessage();
         }
     }
 
-    private void addCamera(String id, String parentLabel) {
+    private void addCamera(String id) {
         try {
             CameraCharacteristics ch = cm.getCameraCharacteristics(id);
-            CamInfo ci = new CamInfo();
-            ci.logicalId = id;
-            ci.key = id;
-            ci.map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Integer facing = ch.get(CameraCharacteristics.LENS_FACING);
-            ci.front = facing != null && facing == CameraMetadata.LENS_FACING_FRONT;
-            Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            ci.sensorOrientation = so == null ? 0 : so;
-            String side = ci.front ? "Front" : (facing != null && facing == CameraMetadata.LENS_FACING_EXTERNAL ? "External" : "Back");
-            ci.label = side + " " + lensDescription(ch) + " (id " + id + ")";
+            boolean front = facing != null && facing == CameraMetadata.LENS_FACING_FRONT;
+            String side = front ? "Front" : (facing != null && facing == CameraMetadata.LENS_FACING_EXTERNAL ? "External" : "Back");
+            CamInfo ci = describe(id, null, ch, ch, side, front);
             if (ci.map != null) cameras.add(ci);
 
             // Lenses hidden behind a logical multi-camera (ultra-wide, tele...) are streamed individually.
-            if (Build.VERSION.SDK_INT >= 28) {
-                int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
-                boolean logical = false;
-                if (caps != null) for (int c : caps)
-                    if (c == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) logical = true;
-                if (logical) {
-                    for (String p : ch.getPhysicalCameraIds()) {
-                        CameraCharacteristics pch = cm.getCameraCharacteristics(p);
-                        CamInfo pi = new CamInfo();
-                        pi.logicalId = id;
-                        pi.physicalId = p;
-                        pi.key = id + ":" + p;
-                        pi.front = ci.front;
-                        Integer pso = pch.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                        pi.sensorOrientation = pso == null ? ci.sensorOrientation : pso;
-                        pi.map = pch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                        pi.label = side + " " + lensDescription(pch) + " (lens " + p + ")";
-                        if (pi.map != null) cameras.add(pi);
-                    }
+            if (Build.VERSION.SDK_INT >= 28 && hasCap(ch, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) {
+                for (String p : ch.getPhysicalCameraIds()) {
+                    CamInfo pi = describe(id, p, cm.getCameraCharacteristics(p), ch, side, front);
+                    if (pi.map != null) cameras.add(pi);
                 }
             }
-        } catch (Exception e) {
-            // skip cameras we cannot describe
-        }
+        } catch (Exception ignored) { }
     }
 
-    /** "26mm" style 35mm-equivalent focal length, which tells wide / ultra-wide / tele apart. */
-    private static String lensDescription(CameraCharacteristics ch) {
+    private static CamInfo describe(String logicalId, String physicalId, CameraCharacteristics ch,
+                                    CameraCharacteristics logical, String side, boolean front) {
+        CamInfo ci = new CamInfo();
+        ci.logicalId = logicalId;
+        ci.physicalId = physicalId;
+        ci.key = physicalId == null ? logicalId : logicalId + ":" + physicalId;
+        ci.front = front;
+        ci.chars = ch;
+        ci.logicalChars = logical;
+        Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        ci.sensorOrientation = so == null ? 0 : so;
+        ci.map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        int eq = equivalentFocal(ch);
+        String kind = eq <= 0 ? "camera" : eq < 20 ? "ultra-wide" : eq > 40 ? "tele" : "wide";
+        String mm = eq > 0 ? eq + "mm" : "";
+        ci.shortLabel = (front ? "Front " : "") + (eq > 0 ? mm : "Cam " + ci.key);
+        ci.label = side + " " + kind + (eq > 0 ? " " + mm : "") + (physicalId != null ? " (lens " + physicalId + ")" : " (id " + logicalId + ")");
+        return ci;
+    }
+
+    /** 35mm-equivalent focal length, which tells wide / ultra-wide / tele apart. */
+    private static int equivalentFocal(CameraCharacteristics ch) {
         float[] f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         SizeF s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-        if (f == null || f.length == 0 || s == null || s.getWidth() <= 0) return "camera";
-        double diag = Math.hypot(s.getWidth(), s.getHeight());
-        int eq = (int) Math.round(f[0] * 43.27 / diag);
-        String kind = eq < 20 ? "ultra-wide" : eq > 40 ? "tele" : "wide";
-        return kind + " " + eq + "mm";
+        if (f == null || f.length == 0 || s == null || s.getWidth() <= 0) return 0;
+        return (int) Math.round(f[0] * 43.27 / Math.hypot(s.getWidth(), s.getHeight()));
+    }
+
+    private static boolean hasCap(CameraCharacteristics ch, int cap) {
+        int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps != null) for (int c : caps) if (c == cap) return true;
+        return false;
+    }
+
+    private static boolean contains(int[] arr, int v) {
+        if (arr != null) for (int a : arr) if (a == v) return true;
+        return false;
     }
 
     CamInfo find(String key) {
+        if (key == null) return null;
         for (CamInfo c : cameras) if (c.key.equals(key)) return c;
         return null;
     }
 
-    private static Size chooseSize(StreamConfigurationMap map) {
-        Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+    private static Size chooseSize(StreamConfigurationMap map, String res) {
+        int tw = "1080p".equals(res) ? 1920 : 1280, th = "1080p".equals(res) ? 1080 : 720;
         Size best = null;
         double bestScore = Double.MAX_VALUE;
-        for (Size s : sizes) {
-            double aspectPenalty = Math.abs((double) s.getWidth() / s.getHeight() - 16.0 / 9.0) * 4;
-            double areaPenalty = Math.abs(Math.log((double) s.getWidth() * s.getHeight() / (TARGET_W * TARGET_H)));
-            double score = aspectPenalty + areaPenalty;
-            if (score < bestScore) { bestScore = score; best = s; }
+        for (Size s : map.getOutputSizes(ImageFormat.YUV_420_888)) {
+            double aspect = Math.abs((double) s.getWidth() / s.getHeight() - 16.0 / 9.0) * 4;
+            double area = Math.abs(Math.log((double) s.getWidth() * s.getHeight() / (tw * th)));
+            if (aspect + area < bestScore) { bestScore = aspect + area; best = s; }
         }
         return best;
     }
 
-    /** Runs on the camera thread. Reopens (or just closes) the camera to match currentKey / on. */
+    // ---------- capabilities and the capture request ----------
+
+    private JSONObject buildCaps(CamInfo ci) {
+        JSONObject o = new JSONObject();
+        try {
+            CameraCharacteristics ch = ci.chars, lc = ci.logicalChars;
+            Range<Integer> ae = lc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            android.util.Rational step = lc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (ae != null && step != null && ae.getUpper() > ae.getLower())
+                o.put("ae_comp", new JSONArray().put(ae.getLower()).put(ae.getUpper()).put(step.doubleValue()));
+            if (hasCap(lc, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) {
+                Range<Integer> iso = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+                Range<Long> exp = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                if (iso != null && exp != null) {
+                    o.put("iso", new JSONArray().put(iso.getLower()).put(iso.getUpper()));
+                    o.put("shutter", new JSONArray().put(exp.getLower()).put(Math.min(exp.getUpper(), MAX_SHUTTER_NS)));
+                }
+            }
+            Float minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            o.put("focus_min", minFocus == null ? 0 : minFocus);
+            int[] afModes = lc.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            o.put("af", contains(afModes, CameraMetadata.CONTROL_AF_MODE_AUTO));
+            Integer maxAf = lc.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+            Integer maxAe = lc.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            o.put("tap", (maxAf != null && maxAf > 0) || (maxAe != null && maxAe > 0));
+            JSONArray awb = new JSONArray();
+            int[] awbModes = lc.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+            for (String name : CamSettings.AWB_NAMES) if (contains(awbModes, CamSettings.awbMode(name))) awb.put(name);
+            o.put("awb", awb);
+            Boolean flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            o.put("torch", flash != null && flash);
+            JSONArray ab = new JSONArray();
+            int[] abModes = lc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
+            for (String name : CamSettings.ANTIBAND_NAMES) if (contains(abModes, CamSettings.antibandMode(name))) ab.put(name);
+            o.put("antiband", ab);
+            float[] zoom = zoomRange(ci);
+            o.put("zoom", new JSONArray().put(zoom[0]).put(zoom[1]));
+            o.put("stab", contains(lc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON));
+            JSONArray res = new JSONArray().put("720p");
+            Size big = chooseSize(ci.map, "1080p");
+            if (big != null && big.getWidth() >= 1600) res.put("1080p");
+            o.put("res", res);
+            o.put("low_light", lowLightRange(ci) != null);
+        } catch (Exception ignored) { }
+        return o;
+    }
+
+    private static boolean useZoomRatio(CamInfo ci) {
+        return Build.VERSION.SDK_INT >= 30 && ci.logicalChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null;
+    }
+
+    private static float[] zoomRange(CamInfo ci) {
+        if (useZoomRatio(ci)) {
+            Range<Float> r = ci.logicalChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            return new float[]{r.getLower(), r.getUpper()};
+        }
+        Float max = ci.logicalChars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+        return new float[]{1f, max == null ? 1f : max};
+    }
+
+    private static Range<Integer> fpsRange(CamInfo ci, boolean lowLight) {
+        if (lowLight) {
+            Range<Integer> r = lowLightRange(ci);
+            if (r != null) return r;
+        }
+        Range<Integer>[] ranges = ci.logicalChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        Range<Integer> best = null;
+        if (ranges != null) for (Range<Integer> r : ranges)
+            if (r.getUpper() == 30 && (best == null || r.getLower() > best.getLower())) best = r;
+        return best;
+    }
+
+    /** A range that lets the frame rate drop (longer exposures) in dim rooms, e.g. [7, 30]. */
+    private static Range<Integer> lowLightRange(CamInfo ci) {
+        Range<Integer>[] ranges = ci.logicalChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        Range<Integer> best = null;
+        if (ranges != null) for (Range<Integer> r : ranges)
+            if (r.getUpper() == 30 && r.getLower() < 30 && (best == null || r.getLower() < best.getLower())) best = r;
+        return best;
+    }
+
+    private Rect cropForZoom(CamInfo ci, float zoom) {
+        Rect a = ci.logicalChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        int w = Math.round(a.width() / zoom), h = Math.round(a.height() / zoom);
+        int l = (a.width() - w) / 2, t = (a.height() - h) / 2;
+        return new Rect(l, t, l + w, t + h);
+    }
+
+    /** Maps a 0..1 point of the streamed image to a metering rectangle in sensor coordinates. */
+    private MeteringRectangle meteringFor(CamInfo ci, float nx, float ny, float zoom) {
+        Rect a = ci.logicalChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        // with CONTROL_ZOOM_RATIO the region coordinates are already post-zoom: the full active array
+        Rect vis = useZoomRatio(ci) ? new Rect(0, 0, a.width(), a.height()) : cropForZoom(ci, zoom);
+        float outAspect = openSize.getWidth() / (float) openSize.getHeight();
+        float vw = vis.width(), vh = vis.height(), left = vis.left, top = vis.top;
+        if (vw / vh > outAspect) { float nw = vh * outAspect; left += (vw - nw) / 2; vw = nw; }
+        else { float nh = vw / outAspect; top += (vh - nh) / 2; vh = nh; }
+        int cx = Math.round(left + nx * vw), cy = Math.round(top + ny * vh);
+        int half = Math.round(vw * 0.06f);
+        Rect r = new Rect(Math.max(vis.left, cx - half), Math.max(vis.top, cy - half),
+                Math.min(vis.right - 1, cx + half), Math.min(vis.bottom - 1, cy + half));
+        return new MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX);
+    }
+
+    /** Builds the repeating request from the settings. triggerAf runs a one-shot autofocus at the tap point. */
+    private void applyRequest(boolean triggerAf) {
+        if (session == null || device == null || reader == null || openInfo == null) return;
+        CamInfo ci = openInfo;
+        CamSettings s = settings;
+        JSONObject c = caps;
+        try {
+            CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+            b.addTarget(reader.getSurface());
+            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+            Range<Integer> fps = fpsRange(ci, s.lowLight);
+            if (fps != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
+
+            JSONArray iso = c.optJSONArray("iso"), sh = c.optJSONArray("shutter");
+            if (s.manualExposure && iso != null && sh != null) {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                int isoV = Math.max(iso.getInt(0), Math.min(iso.getInt(1), s.iso));
+                long shV = Math.max(sh.getLong(0), Math.min(sh.getLong(1), s.shutterNs));
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV);
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shV);
+                b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(shV, 33_333_333L));
+            } else {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                JSONArray ae = c.optJSONArray("ae_comp");
+                if (ae != null) b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        Math.max(ae.getInt(0), Math.min(ae.getInt(1), s.aeComp)));
+                b.set(CaptureRequest.CONTROL_AE_LOCK, s.aeLock);
+            }
+            b.set(CaptureRequest.FLASH_MODE, s.torch && c.optBoolean("torch")
+                    ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CamSettings.antibandMode(s.antiband));
+            b.set(CaptureRequest.CONTROL_AWB_MODE, CamSettings.awbMode(s.awb));
+
+            float[] zr = zoomRange(ci);
+            float zoom = Math.max(zr[0], Math.min(zr[1], s.zoom));
+            if (useZoomRatio(ci)) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+            else if (zoom > 1.001f) b.set(CaptureRequest.SCALER_CROP_REGION, cropForZoom(ci, zoom));
+
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, s.stabilization && c.optBoolean("stab")
+                    ? CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON : CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+
+            double minFocus = c.optDouble("focus_min", 0);
+            boolean point = "point".equals(s.focus) && s.point != null && c.optBoolean("tap");
+            if ("manual".equals(s.focus) && minFocus > 0) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, (float) Math.max(0, Math.min(minFocus, s.focusDistance)));
+            } else if (point) {
+                MeteringRectangle[] region = {meteringFor(ci, s.point[0], s.point[1], zoom)};
+                b.set(CaptureRequest.CONTROL_AF_MODE, c.optBoolean("af")
+                        ? CaptureRequest.CONTROL_AF_MODE_AUTO : CaptureRequest.CONTROL_AF_MODE_OFF);
+                Integer maxAf = ci.logicalChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+                Integer maxAe = ci.logicalChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+                if (maxAf != null && maxAf > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, region);
+                if (maxAe != null && maxAe > 0 && !s.manualExposure) b.set(CaptureRequest.CONTROL_AE_REGIONS, region);
+            } else {
+                int[] modes = ci.logicalChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+                if (contains(modes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+            }
+
+            session.setRepeatingRequest(b.build(), null, cam);
+            if (point && triggerAf && c.optBoolean("af")) {
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                session.capture(b.build(), null, cam);
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                session.capture(b.build(), null, cam);
+            }
+        } catch (Exception e) {
+            // A rejected value must not kill the stream: fall back to defaults once.
+            if (!s.isDefault()) {
+                s.resetAll();
+                persist();
+                error = "That setting isn't supported by this camera, so settings were reset";
+                applyRequest(false);
+                notifyState();
+            }
+        }
+    }
+
+    // ---------- open / close ----------
+
+    /** Runs on the camera thread. Reopens (or just closes) the camera to match currentKey / on / res. */
     private void openCamera() {
         closeCamera();
         final int gen = ++generation;
         error = null;
         CamInfo ci = find(currentKey);
+        if (ci != null) caps = buildCaps(ci);
         if (!on || ci == null) {
-            if (ci == null && cameras.isEmpty()) error = "No cameras found";
+            if (ci == null && cameras.isEmpty()) error = "No cameras found on this phone";
             notifyState();
             return;
         }
-        Size size = chooseSize(ci.map);
-        streamSize = size.getWidth() + "x" + size.getHeight();
+        Size size = chooseSize(ci.map, settings.res);
+        openSize = size;
+        openInfo = ci;
+        streamSize = size.getWidth() + "×" + size.getHeight();
         reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 3);
         final ImageReader r = reader;
         reader.setOnImageAvailableListener(rd -> onImage(rd, ci), cam);
@@ -345,17 +586,17 @@ public class CamService extends Service {
                 @Override
                 public void onDisconnected(CameraDevice d) {
                     d.close();
-                    if (gen == generation) { device = null; fail("Camera disconnected (used by another app?)"); }
+                    if (gen == generation) { device = null; fail("Another app is using the camera. Retrying…"); }
                 }
 
                 @Override
                 public void onError(CameraDevice d, int code) {
                     d.close();
-                    if (gen == generation) { device = null; fail("Camera error " + code); }
+                    if (gen == generation) { device = null; fail("Camera error " + code + ". Retrying…"); }
                 }
             }, cam);
         } catch (Exception e) {
-            fail("Cannot open camera: " + e.getMessage());
+            fail("Cannot open the camera: " + e.getMessage());
         }
         notifyState();
     }
@@ -366,21 +607,12 @@ public class CamService extends Service {
             public void onConfigured(CameraCaptureSession s) {
                 if (gen != generation) { s.close(); return; }
                 session = s;
-                try {
-                    CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                    b.addTarget(r.getSurface());
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-                    Range<Integer> fps = pickFps(ci);
-                    if (fps != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
-                    s.setRepeatingRequest(b.build(), null, cam);
-                } catch (Exception e) {
-                    fail("Cannot start capture: " + e.getMessage());
-                }
+                applyRequest("point".equals(settings.focus));
             }
 
             @Override
             public void onConfigureFailed(CameraCaptureSession s) {
-                if (gen == generation) failNoRetry("This camera cannot stream on this phone");
+                if (gen == generation) failNoRetry("This lens can't stream on this phone. Pick another one.");
             }
         };
         try {
@@ -394,22 +626,7 @@ public class CamService extends Service {
                 device.createCaptureSession(Collections.singletonList(surface), cb, cam);
             }
         } catch (Exception e) {
-            fail("Cannot configure camera: " + e.getMessage());
-        }
-    }
-
-    private Range<Integer> pickFps(CamInfo ci) {
-        try {
-            Range<Integer>[] ranges = cm.getCameraCharacteristics(ci.logicalId)
-                    .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-            Range<Integer> best = null;
-            if (ranges != null) for (Range<Integer> rg : ranges) {
-                if (rg.getUpper() != 30) continue;
-                if (best == null || rg.getLower() > best.getLower()) best = rg;
-            }
-            return best;
-        } catch (Exception e) {
-            return null;
+            fail("Cannot configure the camera: " + e.getMessage());
         }
     }
 
@@ -432,6 +649,8 @@ public class CamService extends Service {
         if (reader != null) { reader.close(); reader = null; }
     }
 
+    // ---------- frames ----------
+
     private void onImage(ImageReader r, CamInfo ci) {
         Image img;
         try {
@@ -441,9 +660,8 @@ public class CamService extends Service {
         }
         if (img == null) return;
         Client c = client;
-        Listener l = listener;
         long now = System.currentTimeMillis();
-        boolean wantPreview = l != null && now - lastPreviewMs > 90;
+        boolean wantPreview = listener != null && now - lastPreviewMs > 40;
         if (c == null && !wantPreview) { img.close(); return; }
         byte[] jpeg;
         int w = img.getWidth(), h = img.getHeight();
@@ -458,10 +676,12 @@ public class CamService extends Service {
         int rotation = ci.front
                 ? (ci.sensorOrientation - deviceOrientation + 360) % 360
                 : (ci.sensorOrientation + deviceOrientation) % 360;
+        lastRotation = rotation;
         if (c != null) c.offerFrame(jpeg, rotation);
-        if (wantPreview) {
+        Listener l = listener;
+        if (wantPreview && l != null) {
             lastPreviewMs = now;
-            main.post(() -> { if (listener != null) listener.onFrame(jpeg, rotation); });
+            l.onFrame(jpeg, rotation); // listener decodes off the main thread
         }
     }
 
@@ -508,13 +728,17 @@ public class CamService extends Service {
         try {
             o.put("type", "state");
             o.put("device", Build.MANUFACTURER + " " + Build.MODEL);
+            o.put("version", BuildConfigVersion.name(this));
             JSONArray arr = new JSONArray();
-            for (CamInfo c : cameras) arr.put(new JSONObject().put("id", c.key).put("label", c.label));
+            for (CamInfo c : cameras)
+                arr.put(new JSONObject().put("id", c.key).put("label", c.label).put("short", c.shortLabel).put("front", c.front));
             o.put("cameras", arr);
             o.put("camera", currentKey == null ? JSONObject.NULL : currentKey);
             o.put("on", on);
             o.put("size", streamSize);
             o.put("error", error == null ? JSONObject.NULL : error);
+            o.put("caps", caps);
+            o.put("settings", settings.toJson());
         } catch (Exception ignored) { }
         return o;
     }
@@ -526,7 +750,6 @@ public class CamService extends Service {
     }
 
     // ---------- network ----------
-
     // Each loop restarts itself after errors (Wi-Fi switch, port briefly busy...) until the service stops.
 
     private void serverLoop() {
@@ -534,7 +757,7 @@ public class CamService extends Service {
             try {
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
-                ss.bind(new java.net.InetSocketAddress(TCP_PORT));
+                ss.bind(new InetSocketAddress(TCP_PORT));
                 serverSocket = ss;
                 while (running) {
                     Socket s = ss.accept();
@@ -567,7 +790,7 @@ public class CamService extends Service {
             try {
                 DatagramSocket s = new DatagramSocket(null);
                 s.setReuseAddress(true);
-                s.bind(new java.net.InetSocketAddress(UDP_PORT));
+                s.bind(new InetSocketAddress(UDP_PORT));
                 s.setBroadcast(true);
                 udpSocket = s;
                 byte[] buf = new byte[256];
@@ -610,9 +833,8 @@ public class CamService extends Service {
             out.add(InetAddress.getByName("255.255.255.255"));
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) continue;
-                for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses())
                     if (ia.getBroadcast() != null) out.add(ia.getBroadcast());
-                }
             }
         } catch (Exception ignored) { }
         return out;
@@ -622,14 +844,22 @@ public class CamService extends Service {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
     }
 
+    private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
+
     private void onCommand(String json) {
         try {
             JSONObject o = new JSONObject(json);
-            String cmd = o.optString("cmd");
-            if ("select".equals(cmd)) selectCamera(o.getString("camera"));
-            else if ("power".equals(cmd)) setOn(o.getBoolean("on"));
-            else if ("hello".equals(cmd)) notifyState();
-            else if ("restart".equals(cmd)) cam.post(this::openCamera); // PC watchdog: frames stalled
+            switch (o.optString("cmd")) {
+                case "select": selectCamera(o.getString("camera")); break;
+                case "power": setOn(o.getBoolean("on")); break;
+                case "hello": notifyState(); break;
+                case "restart": cam.post(this::openCamera); break; // PC watchdog: frames stalled
+                case "set": setSetting(o.getString("key"), o.get("value")); break;
+                case "focus_at": focusAt((float) o.getDouble("x"), (float) o.getDouble("y")); break;
+                case "reset_focus": resetFocus(); break;
+                case "tally": onAir = o.getBoolean("on"); notifyState(); break;
+                default: break;
+            }
         } catch (Exception ignored) { }
     }
 
@@ -718,6 +948,7 @@ public class CamService extends Service {
             if (client == this) {
                 client = null;
                 clientAddr = null;
+                onAir = false;
                 notifyState();
             }
         }

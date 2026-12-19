@@ -45,6 +45,7 @@ def main():
     ico = render(256)
     ico.save(os.path.join(ROOT, "windows", "phonecam", "icon.ico"),
              sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    render(128).save(os.path.join(ROOT, "windows", "phonecam", "ui", "logo.png"))
     # Android launcher icons per density
     for folder, px in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
         out = os.path.join(ROOT, "android", "res", f"mipmap-{folder}")

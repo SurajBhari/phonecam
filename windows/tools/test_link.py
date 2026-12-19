@@ -61,6 +61,61 @@ if len(st["cameras"]) > 1:
     print("  error:", states[-1]["error"])
     conn.send({"cmd": "select", "camera": st["cameras"][0]["id"]})
 
+# camera controls: every setting the phone advertises must round-trip
+time.sleep(1)
+caps, cur = states[-1]["caps"], states[-1]["settings"]
+print("  caps:", caps)
+
+
+def setting(key, value, expect=None):
+    conn.send({"cmd": "set", "key": key, "value": value})
+    want = value if expect is None else expect
+    check(f"set {key}={value}", wait(lambda: states[-1]["settings"].get(key) == want, 4))
+
+
+if caps.get("ae_comp"):
+    setting("ae_comp", caps["ae_comp"][1])
+    setting("ae_lock", True)
+    setting("ae_lock", False)
+    setting("ae_comp", 0)
+if caps.get("iso"):
+    setting("exposure", "manual")
+    setting("iso", caps["iso"][0])
+    setting("shutter_ns", 10_000_000)
+    setting("exposure", "auto")
+if caps.get("awb"):
+    setting("awb", caps["awb"][-1])
+    setting("awb", "auto")
+if caps.get("antiband"):
+    setting("antiband", caps["antiband"][-1])
+    setting("antiband", "auto")
+if caps.get("low_light"):
+    setting("low_light", True)
+    setting("low_light", False)
+if caps.get("zoom") and caps["zoom"][1] > 1:
+    setting("zoom", 2.0)
+    setting("zoom", 1.0)
+if caps.get("focus_min", 0) > 0:
+    setting("focus_distance", caps["focus_min"] / 2)
+    check("manual focus mode", states[-1]["settings"]["focus"] == "manual")
+    setting("focus", "auto")
+conn.send({"cmd": "focus_at", "x": 0.3, "y": 0.6})
+check("focus_at locks focus on a point", wait(lambda: states[-1]["settings"]["focus"] == "point"))
+conn.send({"cmd": "reset_focus"})
+check("reset_focus returns to auto", wait(lambda: states[-1]["settings"]["focus"] == "auto"))
+conn.send({"cmd": "set", "key": "bogus", "value": 1})
+conn.send({"cmd": "tally", "on": True})
+n = len(frames)
+check("bad commands don't break the stream", wait(lambda: len(frames) > n + 5))
+if "1080p" in (caps.get("res") or []):
+    setting("res", "1080p")
+    check("1080p stream", wait(lambda: states[-1]["size"].startswith("19"), 6))
+    n = len(frames)
+    check("1080p frames", wait(lambda: len(frames) > n + 5))
+    print("  1080p frame:", Image.open(io.BytesIO(frames[-1][0])).size)
+    setting("res", "720p")
+check("no camera error", wait(lambda: states[-1]["error"] is None, 4))
+
 if "--watch" in sys.argv:
     print("watching state changes made on the phone for 40s...")
     last = None
