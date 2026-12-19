@@ -1,6 +1,7 @@
 """Window: an HTML UI in a native WebView2 window (pywebview). A localhost-only server serves the page
 and the live preview as MJPEG; controls go through the JS bridge (window.pywebview.api)."""
 import os
+import secrets
 import sys
 import threading
 import time
@@ -18,13 +19,23 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "applic
          ".png": "image/png", ".ico": "image/x-icon"}
 
 
-def make_handler(engine: Engine):
+def make_handler(engine: Engine, token: str, port_box: dict):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_GET(self):
-            path = self.path.split("?")[0]
+            # Only our own window may talk to this server: the Host header blocks DNS-rebinding pages,
+            # and the secret path prefix (only in our window's URL) blocks everything else on this PC.
+            if self.headers.get("Host") != f"127.0.0.1:{port_box['port']}":
+                self.send_error(403)
+                return
+            prefix = f"/{token}/"
+            raw = self.path.split("?")[0]
+            if not raw.startswith(prefix):
+                self.send_error(403)
+                return
+            path = "/" + raw[len(prefix):]
             if path == "/preview.mjpg":
                 return self._mjpeg()
             name = "index.html" if path == "/" else path.lstrip("/")
@@ -119,10 +130,12 @@ def main():
             w.destroy()
 
     updater = Updater(on_launch=lambda: threading.Thread(target=quit_for_update, daemon=True).start())
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+    token, port_box = secrets.token_urlsafe(24), {}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine, token, port_box))
     server.daemon_threads = True
+    port_box["port"] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    url = f"http://127.0.0.1:{port_box['port']}/{token}/"
 
     window = webview.create_window("PhoneCam", url, js_api=Api(engine, updater), width=1280, height=800,
                                    min_size=(980, 640), background_color="#1A1D21")

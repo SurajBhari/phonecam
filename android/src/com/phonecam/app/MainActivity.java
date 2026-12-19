@@ -707,10 +707,16 @@ public class MainActivity extends Activity implements CamService.Listener {
 
     private void handleInstallIntent(Intent intent) {
         if (intent == null || !Updater.ACTION_INSTALL_STATUS.equals(intent.getAction())) return;
+        // This activity is exported: only trust status intents carrying the secret from our own PendingIntent.
+        if (!Updater.TOKEN.equals(intent.getStringExtra(Updater.EXTRA_TOKEN))) return;
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) startActivity(confirm);
+            if (confirm != null && isSystemInstaller(confirm)) {
+                confirm.removeFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                startActivity(confirm);
+            }
         } else if (status != PackageInstaller.STATUS_SUCCESS) {
             updateCard.setVisibility(View.VISIBLE);
             String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
@@ -718,6 +724,14 @@ public class MainActivity extends Activity implements CamService.Listener {
             updateButton.setText("Retry");
             updateButton.setEnabled(true);
         }
+    }
+
+    /** The confirmation screen must belong to a system app (the platform package installer). */
+    private boolean isSystemInstaller(Intent i) {
+        android.content.pm.ResolveInfo ri = getPackageManager().resolveActivity(i, 0);
+        if (ri == null || ri.activityInfo == null) return false;
+        android.content.pm.ApplicationInfo ai = ri.activityInfo.applicationInfo;
+        return (ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
     }
 
     // ---------- formatting ----------

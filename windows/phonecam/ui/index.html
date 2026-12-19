@@ -399,7 +399,7 @@ async function tick() {
   try { S = await api.state(); render(); } catch (e) { /* window closing */ }
   setTimeout(tick, 200);
 }
-window.addEventListener("pywebviewready", () => { api = window.pywebview.api; $("feed").src = "/preview.mjpg"; tick(); });
+window.addEventListener("pywebviewready", () => { api = window.pywebview.api; $("feed").src = "preview.mjpg"; tick(); });
 </script>
 </body>
 </html>

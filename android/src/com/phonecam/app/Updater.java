@@ -23,6 +23,9 @@ import java.net.URL;
 final class Updater {
     static final String LATEST = "https://api.github.com/repos/SurajBhari/phonecam/releases/latest";
     static final String ACTION_INSTALL_STATUS = "com.phonecam.app.INSTALL_STATUS";
+    static final String EXTRA_TOKEN = "com.phonecam.app.TOKEN";
+    /** Random per-process secret: proves an install-status intent came from our own PendingIntent. */
+    static final String TOKEN = java.util.UUID.randomUUID().toString();
 
     static final class Release {
         String version, apkUrl;
@@ -120,6 +123,7 @@ final class Updater {
                 s.fsync(out);
             }
             Intent i = new Intent(a, MainActivity.class).setAction(ACTION_INSTALL_STATUS)
+                    .putExtra(EXTRA_TOKEN, TOKEN)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
             s.commit(PendingIntent.getActivity(a, 7, i, flags).getIntentSender());

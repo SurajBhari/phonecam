@@ -13,7 +13,7 @@ rm -rf "$OUT" && mkdir -p "$OUT/classes" "$OUT/gen" "$OUT/dex"
 "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
 "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -o "$OUT/unsigned.apk" \
   --java "$OUT/gen" --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code "${VERSION_CODE:-2}" --version-name "${VERSION_NAME:-1.1.0}" "$OUT/res.zip"
+  --version-code "${VERSION_CODE:-3}" --version-name "${VERSION_NAME:-1.1.1}" "$OUT/res.zip"
 
 javac -nowarn -Xlint:-options --release 11 -encoding UTF-8 -classpath "$JAR" \
   -d "$OUT/classes" $(find src "$OUT/gen" -name '*.java')
