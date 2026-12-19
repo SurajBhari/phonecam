@@ -14,6 +14,7 @@ TCP_PORT = 5757
 UDP_PORT = 5758     # phone answers probes here
 BEACON_PORT = 5759  # phone announces itself here every 2 s
 PROBE = b"PHONECAM?"
+MAX_MESSAGE = 8 << 20  # a 1080p JPEG is well under this; anything bigger is corrupt or hostile
 
 
 def local_ipv4s():
@@ -134,6 +135,9 @@ class PhoneConnection:
                 if len(head) < 5:
                     break
                 kind, length = head[:1], struct.unpack(">I", head[1:])[0]
+                if length > MAX_MESSAGE:
+                    reason = "Phone sent an invalid message"
+                    break
                 payload = f.read(length)
                 if len(payload) < length:
                     break
